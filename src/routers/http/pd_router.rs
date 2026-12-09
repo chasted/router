@@ -41,7 +41,8 @@ fn decode_policy_can_defer(
     policy: &dyn LoadBalancingPolicy,
     context: &PdRequestContext<'_>,
 ) -> bool {
-    policy.can_redecide_at_dispatch(context.decode_cache.is_some())
+    context.worker_pairs.is_none()
+        && policy.can_redecide_at_dispatch(context.decode_cache.is_some())
 }
 
 /// Stage eligibility shared by admission and the deferred commitment.
@@ -113,8 +114,16 @@ pub(super) fn select_pd_pair(
     bind_decode: bool,
 ) -> Option<PdSelection> {
     let eligibility = Eligibility::new(loads, context);
-    let (prefill_endpoints, prefill_indices) = eligibility.pool(Stage::Prefill, prefill_workers);
-    let (decode_endpoints, decode_indices) = eligibility.pool(Stage::Decode, decode_workers);
+    let (prefill_endpoints, mut prefill_indices) =
+        eligibility.pool(Stage::Prefill, prefill_workers);
+    let (decode_endpoints, mut decode_indices) = eligibility.pool(Stage::Decode, decode_workers);
+    if let Some(pairs) = context.worker_pairs {
+        prefill_indices.retain(|&p| {
+            decode_indices.iter().any(|&d| {
+                pairs.contains(&(prefill_endpoints[p].clone(), decode_endpoints[d].clone()))
+            })
+        });
+    }
     if prefill_indices.is_empty() || decode_indices.is_empty() {
         return None;
     }
@@ -127,6 +136,10 @@ pub(super) fn select_pd_pair(
         prefill_policy,
         context,
     )?;
+    if let Some(pairs) = context.worker_pairs {
+        decode_indices
+            .retain(|&d| pairs.contains(&(prefill.endpoint.clone(), decode_endpoints[d].clone())));
+    }
     let decode = if bind_decode {
         select_stage(
             loads,
@@ -265,14 +278,14 @@ fn select_stage(
                 Some((
                     input,
                     input.prompts.as_deref()?,
-                    *input.work_by_rank.get(&worker.dp_rank())?,
+                    context.prefill_work(worker.url())?,
                 ))
             })
             .collect();
         // Token costs and request counts have different units. If any
         // eligible P has unknown work, compare the whole pool by occupancy.
         if let Some(inputs) = inputs {
-            let work: Vec<_> = inputs.iter().map(|(_, _, work)| *work).collect();
+            let work: Vec<_> = inputs.iter().map(|(_, _, work)| work).collect();
             let costs: Vec<_> = selected_indices
                 .iter()
                 .zip(&work)
@@ -292,7 +305,7 @@ fn select_stage(
             // P follows actual token work across the full eligible pool;
             // decode session affinity must never filter or pin prefill.
             if let Some(picked) = kv.pick_prefill(&costs, &occupancy) {
-                let (input, tokens, _) = inputs[picked];
+                let (input, tokens, _) = &inputs[picked];
                 let estimate = work[picked];
                 let new_tokens = estimate.new_prefill_tokens;
                 let outcome = if !estimate.placement_verified {
@@ -346,7 +359,7 @@ fn select_stage(
         let decode_prices = if !decode_tokens_known {
             None
         } else {
-            context.decode_context.filter(|prices| {
+            context.marginal_decode_context().filter(|prices| {
                 projected
                     .iter()
                     .all(|worker| prices.contains_key(worker.url()))
@@ -419,7 +432,7 @@ fn select_stage(
         } else {
             // Report what the selector actually used, not whether a table merely
             // existed: a table that failed the completeness filter above fell back
-            // to occupancy even though `context.decode_context` was `Some`.
+            // to occupancy even though prepared prices existed.
             match (decode_tokens_known, decode_prices_used) {
                 (true, true) => "context_tokens_marginal",
                 (true, false) => "context_tokens",
@@ -437,15 +450,16 @@ fn select_stage(
         }
         return None;
     };
-    let selected_tokens = (stage == Stage::Prefill)
-        .then(|| {
-            context
-                .prefill_inputs
-                .and_then(|inputs| inputs.get(worker.base_url()))
-                .and_then(|input| input.prompts.as_ref())
-                .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum())
-        })
-        .flatten();
+    let selected_input = if stage == Stage::Prefill {
+        context
+            .prefill_inputs
+            .and_then(|inputs| inputs.get(worker.base_url()))
+    } else {
+        None
+    };
+    let selected_tokens = selected_input
+        .and_then(|input| input.prompts.as_ref())
+        .map(|prompts| prompts.iter().map(|ids| ids.len() as u64).sum());
     Some(StageDecision {
         fallback_reason: if stage == Stage::Prefill && kv_aware {
             Some(if unknown_backlog {
@@ -474,7 +488,7 @@ fn select_stage(
             Stage::Decode => {
                 let additional = if decode_prices_used {
                     context
-                        .decode_context
+                        .marginal_decode_context()
                         .and_then(|prices| prices.get(worker.url()))
                         .copied()
                         .unwrap_or(0)
@@ -488,6 +502,13 @@ fn select_stage(
         affinity_outcome,
         affinity: affinity_binding,
     })
+}
+
+/// Worker whose [`Worker::load`] reports a sampled occupancy instead of the
+/// object-local counter. Program prefill uses this because discovery rebuilds
+/// the worker on every turn.
+pub(super) fn with_sampled_load(inner: Arc<dyn Worker>, load: usize) -> Arc<dyn Worker> {
+    Arc::new(PolicyWorker { inner, load })
 }
 
 /// Selection-only view: load is an immutable sample from the admission lock.
@@ -565,6 +586,7 @@ pub struct PdRouterBase {
     pub load_monitor_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     pub client: Client,
     api_key: Option<String>,
+    prefix_preparation_timeout: Duration,
     pub circuit_breaker_config: CircuitBreakerConfig,
     // Fallback DP size for servers that report no engine metrics
     pub dp_size: usize,
@@ -577,13 +599,16 @@ fn build_dp_workers(
     worker_type: WorkerType,
     circuit_breaker_config: &CircuitBreakerConfig,
     health_config: Option<&HealthConfig>,
+    api_key: Option<&str>,
 ) -> Result<Vec<Arc<dyn Worker>>, String> {
     let (base_url, _) = dp_utils::parse_worker_url(url);
+    let api_key = api_key.map(Arc::<str>::from);
 
     // DPAwareWorker strips the @rank suffix in endpoint_url(), preventing
     // IPv6+DP URL corruption where HTTP clients read @N as userinfo (RFC 3986).
     let dp_worker = |rank: usize| -> Arc<dyn Worker> {
         let worker = DPAwareWorker::new(base_url.clone(), rank, dp_size, worker_type.clone())
+            .with_worker_api_key(api_key.clone())
             .with_circuit_breaker_config(circuit_breaker_config.clone());
         let worker = match health_config {
             Some(config) => worker.with_health_config(config.clone()),
@@ -598,6 +623,7 @@ fn build_dp_workers(
             Some(rank) => dp_worker(rank),
             None => {
                 let worker = BasicWorker::new(url.to_string(), worker_type.clone())
+                    .with_worker_api_key(api_key.clone())
                     .with_dp_size(dp_size)
                     .with_circuit_breaker_config(circuit_breaker_config.clone());
                 let worker = match health_config {
@@ -640,7 +666,7 @@ impl PdRouterBase {
                         base,
                         PdPrefillInput {
                             prompts,
-                            work_by_rank: HashMap::new(),
+                            image: None,
                             allow_credit: false,
                             fallback_reason: reason,
                         },
@@ -700,7 +726,8 @@ impl PdRouterBase {
                     route,
                     headers,
                     self.api_key.as_deref(),
-                    Duration::from_secs(1),
+                    self.prefix_preparation_timeout,
+                    false,
                 )
                 .await
             }
@@ -746,23 +773,49 @@ impl PdRouterBase {
     ) -> Option<(PdSelection, PdAttempt)> {
         let prefill_policy = self.policy_registry.get_prefill_policy();
         let decode_policy = self.policy_registry.get_decode_policy();
-        let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), context);
-        let select = |loads: &Loads| {
-            select_pd_pair(
-                loads,
-                prefill_workers,
-                decode_workers,
-                prefill_policy.as_ref(),
-                decode_policy.as_ref(),
-                context,
-                !defer,
-            )
-        };
-        let reserve_decode = !context.probe;
-        let admitted = if defer {
-            self.pd_load.admit_deferred(select)
-        } else {
-            self.pd_load.admit_with(select, reserve_decode)
+        let pairs = self
+            .kv_state
+            .as_ref()
+            .and_then(|state| state.allowed_worker_pairs(prefill_workers, decode_workers));
+        let mut context = context.clone();
+        context.worker_pairs = pairs.as_ref();
+        // Deferred selection has no prefill pair. When any hybrid pairs are
+        // configured, commit decode at admission for the entire pool.
+        let defer = defer_decode && decode_policy_can_defer(decode_policy.as_ref(), &context);
+        let admitted = {
+            // Keep the source guards until admission has committed the selection.
+            let mut prefill_validated = None;
+            let mut decode_validated = None;
+            let select = |loads: &Loads| {
+                let context = PdRequestContext {
+                    prefill_pricing: context
+                        .prefill_pricing
+                        .map(|prices| prices.validate(prefill_workers, &mut prefill_validated)),
+                    decode_pricing: if !defer && !context.probe {
+                        context
+                            .decode_pricing
+                            .map(|prices| prices.validate(decode_workers, &mut decode_validated))
+                    } else {
+                        None
+                    },
+                    ..context.clone()
+                };
+                let selection = select_pd_pair(
+                    loads,
+                    prefill_workers,
+                    decode_workers,
+                    prefill_policy.as_ref(),
+                    decode_policy.as_ref(),
+                    &context,
+                    !defer,
+                )?;
+                let prediction = (!context.probe)
+                    .then(|| prefill_workers.get(selection.prefill.worker_index))
+                    .flatten()
+                    .and_then(|worker| context.prefill_prediction(worker.url()));
+                Some((selection, prediction))
+            };
+            self.pd_load.admit_with(select, !defer && !context.probe)
         };
         if let Some((selection, attempt)) = &admitted {
             let deferred = attempt.decode_pending_commit();
@@ -822,8 +875,7 @@ impl PdRouterBase {
             &[url.to_string()],
             self.worker_startup_timeout_secs,
             self.worker_startup_check_interval_secs,
-            // PD health checks do not send the API key yet.
-            None,
+            self.api_key.as_deref(),
         )
         .await
         .map_err(|_| PDRouterError::HealthCheckFailed {
@@ -1040,6 +1092,7 @@ impl PdRouterBase {
             worker_type,
             &self.circuit_breaker_config,
             None,
+            self.api_key.as_deref(),
         )
         .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
 
@@ -1242,10 +1295,6 @@ impl PdRouterBase {
             window_duration: Duration::from_secs(circuit_breaker_config.window_duration_secs),
         };
 
-        if ctx.router_config.api_key.is_some() {
-            warn!("--api-key is not applied to P/D worker health checks yet");
-        }
-
         // Workers must be up before they can report their engine count.
         let prefill_base_urls: Vec<String> =
             prefill_urls.iter().map(|(url, _)| url.clone()).collect();
@@ -1255,8 +1304,7 @@ impl PdRouterBase {
                     urls,
                     ctx.router_config.worker_startup_timeout_secs,
                     ctx.router_config.worker_startup_check_interval_secs,
-                    // PD health checks do not send the API key yet.
-                    None,
+                    ctx.router_config.api_key.as_deref(),
                 )
                 .await?;
             }
@@ -1288,6 +1336,7 @@ impl PdRouterBase {
                 worker_type,
                 &core_cb_config,
                 Some(&health_config),
+                ctx.router_config.api_key.as_deref(),
             )? {
                 ctx.worker_registry.register(worker);
             }
@@ -1363,7 +1412,10 @@ impl PdRouterBase {
                 PdKvState::start(
                     ctx.client.clone(),
                     ctx.router_config.api_key.clone(),
+                    ctx.router_config.prefix_preparation_timeout(),
                     ctx.router_config.pd_kv_event_sources.clone(),
+                    ctx.router_config.kv_connector,
+                    ctx.router_config.pd_worker_pairs.clone(),
                     Arc::clone(&ctx.worker_registry),
                     kv_aware_ops(prefill_policy.as_ref())
                         .is_some()
@@ -1372,6 +1424,8 @@ impl PdRouterBase {
                         .is_some()
                         .then(|| decode_policy.clone()),
                     ctx.router_config.kv_event_strict_recovery,
+                    ctx.router_config.program_scheduling.is_none(),
+                    ctx.router_config.epd.is_none(),
                 )
                 .await,
             )
@@ -1391,6 +1445,7 @@ impl PdRouterBase {
             load_monitor_handle,
             client: ctx.client.clone(),
             api_key: ctx.router_config.api_key.clone(),
+            prefix_preparation_timeout: ctx.router_config.prefix_preparation_timeout(),
             circuit_breaker_config: core_cb_config,
             dp_size: fallback_dp_size,
         })
@@ -1572,6 +1627,7 @@ impl PdRouterBase {
         decode_workers: &[Arc<dyn Worker>],
     ) -> Response {
         let context = PdRequestContext {
+            worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
@@ -1581,7 +1637,8 @@ impl PdRouterBase {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
-            decode_context: None,
+            prefill_pricing: None,
+            decode_pricing: None,
             route: "/health_generate",
             probe: true,
         };
@@ -1922,6 +1979,7 @@ mod tests {
             load_monitor_handle: None,
             client: Client::new(),
             api_key: None,
+            prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size: 1,
         }
@@ -1943,6 +2001,7 @@ mod tests {
             load_monitor_handle: None,
             client: Client::new(),
             api_key: None,
+            prefix_preparation_timeout: Duration::from_secs(1),
             circuit_breaker_config: CircuitBreakerConfig::default(),
             dp_size,
         }
@@ -2105,6 +2164,7 @@ mod tests {
         let prefill_workers = router.worker_registry.get_prefill_workers();
         let decode_workers = router.worker_registry.get_decode_workers();
         let context = PdRequestContext {
+            worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
@@ -2114,7 +2174,8 @@ mod tests {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
-            decode_context: None,
+            prefill_pricing: None,
+            decode_pricing: None,
             route: "/health_generate",
             probe: true,
         };
@@ -2136,6 +2197,7 @@ mod tests {
 
         let empty: Vec<Arc<dyn Worker>> = Vec::new();
         let context = PdRequestContext {
+            worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: None,
@@ -2145,7 +2207,8 @@ mod tests {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
-            decode_context: None,
+            prefill_pricing: None,
+            decode_pricing: None,
             route: "/health_generate",
             probe: true,
         };
@@ -2701,90 +2764,85 @@ mod tests {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod admission_tests {
-    use super::super::pd_types::PdLoadSample;
+    use super::super::pd_types::{PdLoadSample, StagePricing};
     use super::*;
     use crate::core::{BasicWorker, DPAwareWorker};
-    use crate::policies::{
-        AffinityKey, CostParams, KvAwarePolicy, RequestHeaders, RoundRobinPolicy,
-    };
+    use crate::policies::{AffinityKey, KvAwarePolicy, RequestHeaders, RoundRobinPolicy};
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     fn prefix_policy_with_blocks(
         p: &[Arc<dyn Worker>],
         tokens: &[u32],
         stored_blocks: usize,
-        params: CostParams,
     ) -> KvAwarePolicy {
-        use crate::kv_index::{
-            CacheKey, HashMode, KvBlockIndexer, ResidencyOwner, RoutableTarget, StorageTier,
-        };
-        let policy = KvAwarePolicy::new(params);
-        let index = Arc::new(KvBlockIndexer::new());
-        let hashes = KvAwarePolicy::local_hashes(tokens, 16);
-        let blocks: Vec<_> = hashes
-            .into_iter()
-            .enumerate()
-            .take(stored_blocks)
-            .map(|(i, hash)| (Arc::<str>::from(format!("block-{i}")), hash))
-            .collect();
-        index.store(
-            0,
-            ResidencyOwner::Worker {
-                source: Arc::from(p[1].base_url()),
-                dp_rank: 0,
-                incarnation: 0,
-            },
-            StorageTier::Device,
-            None,
-            &blocks,
-        );
-        for worker in p {
+        use crate::kv_index::source::test_support::{full_binding, warm_full};
+        use crate::kv_index::{CacheKey, RoutableTarget};
+
+        let policy = KvAwarePolicy::default();
+        let stored_tokens = (tokens.len() / 16).min(stored_blocks) * 16;
+        for (i, worker) in p.iter().enumerate() {
+            let target = RoutableTarget {
+                instance_id: Arc::from(worker.base_url()),
+                dp_rank: worker.dp_rank().unwrap_or(0) as u32,
+            };
+            let binding = Arc::new(full_binding(target.clone(), 16));
+            binding.begin_empty(0);
+            if i == 1 {
+                warm_full(&binding, 0, &tokens[..stored_tokens]);
+            }
             policy.register_target_with_cache_identity(
                 worker.url(),
-                RoutableTarget {
-                    instance_id: Arc::from(worker.base_url()),
-                    dp_rank: 0,
-                },
+                target,
                 CacheKey {
                     model: Arc::from("model"),
-                    hash_mode: HashMode::Sha256,
                     block_size: 16,
                 },
-                index.clone(),
+                binding,
             );
         }
         policy
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     fn resident_prefix_policy(p: &[Arc<dyn Worker>], tokens: &[u32]) -> KvAwarePolicy {
-        prefix_policy_with_blocks(p, tokens, usize::MAX, CostParams::default())
+        prefix_policy_with_blocks(p, tokens, usize::MAX)
     }
 
     fn token_inputs(
         p: &[Arc<dyn Worker>],
         tokens: &[u32],
         policy: &KvAwarePolicy,
-    ) -> HashMap<String, super::super::pd_types::PdPrefillInput> {
-        p.iter()
+    ) -> (
+        HashMap<String, PdPrefillInput>,
+        crate::policies::PdWorkPrices,
+    ) {
+        let prompts: Arc<[Vec<u32>]> = Arc::from([tokens.to_vec()]);
+        let inputs: Vec<_> = p
+            .iter()
+            .map(|worker| (worker.as_ref(), prompts.as_ref(), true))
+            .collect();
+        let prices = kv_aware_ops(policy)
+            .unwrap()
+            .prepare_prefill_prices(&inputs, &mut crate::policies::PromptHashes::new())
+            .unwrap();
+        let inputs = p
+            .iter()
             .map(|worker| {
                 (
                     worker.base_url().to_owned(),
-                    super::super::pd_types::PdPrefillInput {
-                        prompts: Some(Arc::from(vec![tokens.to_vec()])),
-                        work_by_rank: HashMap::from([(
-                            worker.dp_rank(),
-                            kv_aware_ops(policy).unwrap().estimate_prefill_work(
-                                &[(worker.as_ref(), &[tokens.to_vec()], true)],
-                                &mut crate::policies::PromptHashes::new(),
-                            )[0],
-                        )]),
+                    PdPrefillInput {
+                        prompts: Some(prompts.clone()),
+                        image: None,
                         allow_credit: true,
                         fallback_reason: None,
                     },
                 )
             })
-            .collect()
+            .collect();
+        (inputs, prices)
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn pd_prefix_credit_changes_placement_and_charges_exact_attempt_work() {
         let manager = Arc::new(PdLoadManager::default());
@@ -2797,15 +2855,22 @@ mod admission_tests {
             .unwrap();
         assert_eq!(colocated.worker_index, 1);
         assert_eq!(colocated.new_prefill_tokens, 1);
-        let inputs = token_inputs(&p, &tokens, &policy);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
         let mut context = context();
         context.prefill_inputs = Some(&inputs);
+        context.prefill_pricing = Some(StagePricing::Validated(&validated));
         let (first, a) = manager
             .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, true))
             .unwrap();
         assert_eq!(first.prefill.worker_index, 1); // Warm P wins over the first idle P.
         assert_eq!(first.prefill.new_prefill_tokens, Some(1));
         assert_eq!(first.prefill.credited_prefix_tokens, Some(32));
+        let prediction = context
+            .prefill_prediction(p[first.prefill.worker_index].url())
+            .unwrap();
+        assert_eq!(prediction.target().instance_id.as_ref(), p[1].base_url());
+        assert_eq!(prediction.cached_tokens(), Some(32));
         assert_eq!(first.prefill.fallback_reason, None);
         let (second, b) = manager
             .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, true))
@@ -2839,80 +2904,142 @@ mod admission_tests {
         assert_eq!(selection.prefill.new_prefill_tokens, Some(33));
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
-    fn dp_rank_decode_prices_are_matched_by_worker_url() {
-        let p = pool("p", 1);
-        let d: Vec<Arc<dyn Worker>> = (0..2)
+    fn pd_clear_after_pricing_removes_only_the_revoked_candidates_credit() {
+        use crate::kv_index::source::test_support::{event_batch, full_binding, warm_full};
+        use crate::kv_index::{CacheKey, KVEvent, RoutableTarget};
+        use crate::policies::{KvAwareOps, PromptHashes};
+
+        let policy = KvAwarePolicy::default();
+        let prompts = [vec![42; 33]];
+        // Same engine URL, independent rank snapshots and prices.
+        let workers: Vec<Arc<dyn Worker>> = (0..2)
             .map(|rank| {
                 Arc::new(DPAwareWorker::new(
-                    "http://d:8000".to_string(),
+                    "http://worker:8000".into(),
                     rank,
                     2,
                     WorkerType::Decode,
                 )) as Arc<dyn Worker>
             })
             .collect();
-        assert_eq!(d[0].base_url(), d[1].base_url());
-        assert_ne!(d[0].url(), d[1].url());
-
-        let mut loads = Loads::new();
-        loads.insert(
-            (Stage::Decode, PdEndpoint::for_worker(d[0].as_ref())),
+        let mut sources = Vec::new();
+        for (index, (worker, warm)) in workers.iter().zip([32, 16]).enumerate() {
+            let target = RoutableTarget {
+                instance_id: worker.base_url().into(),
+                dp_rank: index as u32,
+            };
+            let source = Arc::new(full_binding(target.clone(), 16));
+            source.begin_empty(0);
+            warm_full(&source, 0, &prompts[0][..warm]);
+            policy.register_target_with_cache_identity(
+                worker.url(),
+                target,
+                CacheKey {
+                    model: "model".into(),
+                    block_size: 16,
+                },
+                source.clone(),
+            );
+            sources.push(source);
+        }
+        let inputs: Vec<_> = workers
+            .iter()
+            .map(|worker| (worker.as_ref(), prompts.as_slice(), true))
+            .collect();
+        let prices = policy
+            .prepare_decode_prices(&inputs, &mut PromptHashes::new(), false)
+            .unwrap();
+        let (prefill_inputs, prefill_prices) = token_inputs(&workers, &prompts[0], &policy);
+        let other_decode = pool("other-decode", 1);
+        let manager = PdLoadManager::default();
+        let loads = Loads::from([(
+            (Stage::Decode, PdEndpoint::for_worker(workers[0].as_ref())),
             PdLoadSample {
-                active_decode_tokens: 100,
+                active_decode_tokens: 10,
                 ..Default::default()
             },
-        );
-        loads.insert(
-            (Stage::Decode, PdEndpoint::for_worker(d[1].as_ref())),
-            PdLoadSample {
-                active_decode_tokens: 60,
-                ..Default::default()
-            },
-        );
-        let policy = KvAwarePolicy::default();
-
-        // Without prices the less occupied rank wins.
-        let baseline = select_pd_pair(&loads, &p, &d, &policy, &policy, &context(), true).unwrap();
-        assert_eq!(
-            baseline.decode.endpoint,
-            PdEndpoint::for_worker(d[1].as_ref())
-        );
-
-        // A fully cached prefix on @0 (0 new tokens) beats @1's 50-token gap.
-        // Both keys are `Worker::url()`; keying by `base_url()` would collapse
-        // the two ranks and leave the whole table unusable.
-        let prices = HashMap::from([
-            (d[0].url().to_owned(), 0u64),
-            (d[1].url().to_owned(), 50u64),
-        ]);
-        let priced = PdRequestContext {
-            decode_context: Some(&prices),
-            ..context()
+        )]);
+        let select_decode = |prices: &crate::policies::ValidatedWorkPrices<'_>| {
+            let decode_context = PdRequestContext {
+                decode_pricing: Some(StagePricing::Validated(prices)),
+                ..context()
+            };
+            select_decode_stage(&loads, &workers, &policy, &decode_context).unwrap()
         };
-        let selection = select_pd_pair(&loads, &p, &d, &policy, &policy, &priced, true).unwrap();
-        assert_eq!(
-            selection.decode.endpoint,
-            PdEndpoint::for_worker(d[0].as_ref()),
-            "prefix credit on @0 must change the Decode choice"
-        );
 
-        // Missing one rank makes the table incomplete: the selector must ignore
-        // the price of the other rank and fall back to occupancy, where @1 wins.
-        let partial = HashMap::from([(d[0].url().to_owned(), 0u64)]);
-        let partial_context = PdRequestContext {
-            decode_context: Some(&partial),
-            ..context()
+        // Occupancy alone picks rank 1. Honoring its 17-token price while
+        // leaving rank 0 unpriced would pick rank 0 with 10 occupied tokens.
+        let partial = policy
+            .prepare_decode_prices(&inputs[1..], &mut PromptHashes::new(), false)
+            .unwrap();
+        assert_eq!(select_decode(&partial.validate(&workers)).worker_index, 1);
+
+        let select = |expected_tokens: [u64; 2], expected_worker: usize| {
+            let decode = prices.validate(&workers);
+            let tokens = decode.tokens();
+            assert_eq!(
+                [tokens[workers[0].url()], tokens[workers[1].url()]],
+                expected_tokens
+            );
+            assert_eq!(select_decode(&decode).worker_index, expected_worker);
+
+            let (selection, attempt) = {
+                let mut prefill_validated = None;
+                manager
+                    .admit(|loads| {
+                        let context = PdRequestContext {
+                            prefill_inputs: Some(&prefill_inputs),
+                            prefill_pricing: Some(
+                                StagePricing::Prepared(&prefill_prices)
+                                    .validate(&workers, &mut prefill_validated),
+                            ),
+                            ..context()
+                        };
+                        let work = context.prefill_work(workers[0].url()).unwrap();
+                        assert_eq!(work.new_prefill_tokens, expected_tokens[0]);
+                        assert!(work.placement_verified);
+                        assert_eq!(
+                            context
+                                .prefill_prediction(workers[0].url())
+                                .as_ref()
+                                .and_then(|prediction| prediction.cached_tokens()),
+                            (expected_tokens[0] == 1).then_some(32),
+                        );
+                        select_pd_pair(
+                            loads,
+                            &workers,
+                            &other_decode,
+                            &policy,
+                            &policy,
+                            &context,
+                            true,
+                        )
+                    })
+                    .unwrap()
+            };
+            let expected = expected_tokens[expected_worker];
+            assert_eq!(selection.prefill.worker_index, expected_worker);
+            assert_eq!(selection.prefill.new_prefill_tokens, Some(expected));
+            assert_eq!(
+                sample(&manager, Stage::Prefill, &selection.prefill.endpoint).active_prefill_tokens,
+                expected
+            );
+            drop(attempt);
+            assert!(manager.snapshot().is_empty());
         };
-        let fallback =
-            select_pd_pair(&loads, &p, &d, &policy, &policy, &partial_context, true).unwrap();
-        assert_eq!(
-            fallback.decode.endpoint,
-            PdEndpoint::for_worker(d[1].as_ref()),
-            "a price table missing one DP rank must not credit the others"
-        );
+        select([1, 17], 0);
+        sources[0]
+            .apply_batch(
+                1,
+                &event_batch(vec![KVEvent::AllBlocksCleared(Default::default())]),
+            )
+            .unwrap();
+        select([33, 17], 1);
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn prefill_backlog_shifts_to_idle_worker() {
         let p = pool("p", 2);
@@ -2924,9 +3051,11 @@ mod admission_tests {
         let tokens: Vec<u32> = (0..400).collect();
         let mut context = context();
 
-        let policy = prefix_policy_with_blocks(&p, &tokens, 12, CostParams::default());
-        let inputs = token_inputs(&p, &tokens, &policy);
+        let policy = prefix_policy_with_blocks(&p, &tokens, 12);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
         context.prefill_inputs = Some(&inputs);
+        context.prefill_pricing = Some(StagePricing::Validated(&validated));
         let manager = Arc::new(PdLoadManager::default());
         let (first, a) = manager
             .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, true))
@@ -2942,6 +3071,7 @@ mod admission_tests {
         drop((a, b));
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn unknown_inflight_work_forces_one_unit_consistent_pool_fallback() {
         let manager = Arc::new(PdLoadManager::default());
@@ -2952,9 +3082,11 @@ mod admission_tests {
         let (_, unknown) = manager
             .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context(), true))
             .unwrap();
-        let inputs = token_inputs(&p, &tokens, &policy);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
         let mut context = context();
         context.prefill_inputs = Some(&inputs);
+        context.prefill_pricing = Some(StagePricing::Validated(&validated));
         let (selection, known) = manager
             .admit(|loads| select_pd_pair(loads, &p, &d, &policy, &policy, &context, true))
             .unwrap();
@@ -2964,6 +3096,14 @@ mod admission_tests {
         );
         assert_eq!(selection.prefill.new_prefill_tokens, Some(33));
         assert_eq!(selection.prefill.credited_prefix_tokens, Some(0));
+        assert_eq!(
+            context
+                .prefill_prediction(p[selection.prefill.worker_index].url())
+                .as_ref()
+                .and_then(|prediction| prediction.cached_tokens()),
+            Some(32)
+        );
+        assert!(unknown.kv_observation().is_none());
         drop((unknown, known));
         assert!(manager.snapshot().is_empty());
     }
@@ -2981,6 +3121,7 @@ mod admission_tests {
 
     fn context() -> PdRequestContext<'static> {
         PdRequestContext {
+            worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
@@ -2990,10 +3131,32 @@ mod admission_tests {
             affinity_key: None,
             lora_name: None,
             cache_salt: None,
-            decode_context: None,
+            prefill_pricing: None,
+            decode_pricing: None,
             route: "/v1/completions",
             probe: false,
         }
+    }
+
+    #[test]
+    fn hybrid_pair_filter_applies_to_both_stages() {
+        let p = pool("p", 2);
+        let d = pool("d", 2);
+        let allowed = HashSet::from([(
+            PdEndpoint::for_worker(p[1].as_ref()),
+            PdEndpoint::for_worker(d[0].as_ref()),
+        )]);
+        let mut context = context();
+        context.worker_pairs = Some(&allowed);
+        let policy = KvAwarePolicy::default();
+        assert!(!decode_policy_can_defer(&policy, &context));
+        let selected =
+            select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &context, true).unwrap();
+        assert_eq!(selected.prefill.worker_index, 1);
+        assert_eq!(selected.decode.worker_index, 0);
+        let empty = HashSet::new();
+        context.worker_pairs = Some(&empty);
+        assert!(select_pd_pair(&Loads::new(), &p, &d, &policy, &policy, &context, true).is_none());
     }
 
     fn admit(
@@ -3048,6 +3211,7 @@ mod admission_tests {
 
     fn context_with_session(session: &str) -> PdRequestContext<'static> {
         PdRequestContext {
+            worker_pairs: None,
             prefill_inputs: None,
             model_id: None,
             legacy_policy_input: Some("original request"),
@@ -3057,7 +3221,8 @@ mod admission_tests {
             affinity_key: Some(affinity_key(session)),
             lora_name: None,
             cache_salt: None,
-            decode_context: None,
+            prefill_pricing: None,
+            decode_pricing: None,
             route: "/v1/completions",
             probe: false,
         }
@@ -3155,6 +3320,76 @@ mod admission_tests {
         attempt.finish_prefill();
         drop(attempt);
         assert!(manager.snapshot().is_empty());
+    }
+
+    #[cfg(all(feature = "cpu", feature = "ready"))]
+    #[test]
+    fn deferred_decode_commit_preserves_prefill_observation_and_full_context_charge() {
+        use crate::kv_index::observation::test_helpers::*;
+        let metrics = render(|| {
+            let manager = Arc::new(PdLoadManager::default());
+            let p = pool("p", 2);
+            let d = pool("d", 2);
+            let tokens: Vec<u32> = (0..33).collect();
+            let policy = resident_prefix_policy(&p, &tokens);
+            let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+            let validated = prices.validate(&p);
+            let mut context = context();
+            context.prefill_inputs = Some(&inputs);
+            context.prefill_pricing = Some(StagePricing::Validated(&validated));
+            let (selection, attempt) = manager
+                .admit_with(
+                    |loads| {
+                        let selection =
+                            select_pd_pair(loads, &p, &d, &policy, &policy, &context, false)?;
+                        let prediction =
+                            context.prefill_prediction(p[selection.prefill.worker_index].url());
+                        Some((selection, prediction))
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(selection.prefill.new_prefill_tokens, Some(1));
+            assert_eq!(selection.prefill.credited_prefix_tokens, Some(32));
+            let observation = attempt.kv_observation().unwrap().clone();
+            assert!(attempt.decode_pending_commit());
+            attempt.finish_prefill();
+            let decision = manager
+                .commit_decode(&attempt, |loads| {
+                    select_decode_stage(loads, &d, &policy, &context)
+                })
+                .unwrap();
+            let pending = sample(&manager, Stage::Decode, &decision.endpoint);
+            assert_eq!(pending.pending_decode_requests, 1);
+            assert_eq!(pending.decode_tokens(), Some(33));
+            assert_eq!(pending.unknown_decode_requests, 0);
+            assert!(manager
+                .commit_decode(&attempt, |loads| {
+                    select_decode_stage(loads, &d, &policy, &context)
+                })
+                .is_none());
+            attempt.begin_decode();
+            let active = sample(&manager, Stage::Decode, &decision.endpoint);
+            assert_eq!(active.pending_decode_tokens, 0);
+            assert_eq!(active.active_decode_tokens, 33);
+            assert!(Arc::ptr_eq(&observation, attempt.kv_observation().unwrap()));
+            observation.record_once(Ok(32));
+            attempt.finish_decode();
+            attempt.release();
+            drop(attempt);
+            drop(observation);
+            assert!(manager.snapshot().is_empty());
+        });
+        assert!(has_outcome(&metrics, "observed", "none"), "{metrics}");
+        assert!(
+            metrics.contains("vllm_router_kv_actual_cached_tokens_count 1"),
+            "{metrics}"
+        );
+        assert!(
+            metrics
+                .contains("vllm_router_kv_cached_token_absolute_error_sum{direction=\"exact\"} 0"),
+            "{metrics}"
+        );
     }
 
     #[test]
@@ -3315,6 +3550,7 @@ mod admission_tests {
         ))
     }
 
+    #[cfg(all(feature = "cpu", feature = "ready"))]
     #[test]
     fn decode_affinity_does_not_filter_prefill_token_cost_candidates() {
         let manager = Arc::new(PdLoadManager::default());
@@ -3324,9 +3560,11 @@ mod admission_tests {
         let policy = resident_prefix_policy(&p, &tokens).with_shared_affinity(Arc::new(
             crate::policies::KvAffinityTable::with_ttl(Some(Duration::from_secs(1800))),
         ));
-        let inputs = token_inputs(&p, &tokens, &policy);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
         let mut ctx = context_with_session("session-a");
         ctx.prefill_inputs = Some(&inputs);
+        ctx.prefill_pricing = Some(StagePricing::Validated(&validated));
         let (first, a) = admit_with(&manager, &p, &d, &policy, &ctx);
         assert_eq!(first.prefill.worker_index, 1);
         assert_eq!(first.prefill.new_prefill_tokens, Some(1));
@@ -3501,9 +3739,11 @@ mod admission_tests {
         let d = pool("d", 1);
         let policy = KvAwarePolicy::default();
         let tokens: Vec<u32> = (0..33).collect();
-        let inputs = token_inputs(&p, &tokens, &policy);
+        let (inputs, prices) = token_inputs(&p, &tokens, &policy);
+        let validated = prices.validate(&p);
         let mut ctx = context();
         ctx.prefill_inputs = Some(&inputs);
+        ctx.prefill_pricing = Some(StagePricing::Validated(&validated));
 
         // Every admission starts from an idle pool again, so the same
         // equal-cost tie is met on each turn.
@@ -3947,6 +4187,7 @@ mod admission_tests {
         };
         fn ctx(model: &str) -> PdRequestContext<'_> {
             PdRequestContext {
+                worker_pairs: None,
                 prefill_inputs: None,
                 model_id: Some(model),
                 legacy_policy_input: Some("original request"),
@@ -3956,7 +4197,8 @@ mod admission_tests {
                 affinity_key: None,
                 lora_name: None,
                 cache_salt: None,
-                decode_context: None,
+                prefill_pricing: None,
+                decode_pricing: None,
                 route: "/v1/completions",
                 probe: false,
             }
