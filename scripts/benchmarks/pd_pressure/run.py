@@ -248,8 +248,10 @@ def provenance(recorder, args):
     recorder.data["untracked_source_sha256"] = {}
     for relative in filter(None, untracked.split("\0")):
         source = (args.repo / relative).resolve()
-        if not source.is_relative_to(args.repo):
-            raise ValueError(f"source snapshot escapes repository: {relative}")
+        try:
+            source.relative_to(args.repo)
+        except ValueError as exc:
+            raise ValueError(f"source snapshot escapes repository: {relative}") from exc
         destination = recorder.directory / "source-snapshot" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
