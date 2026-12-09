@@ -10,6 +10,14 @@ pub enum PressureMode {
 }
 
 impl PressureMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
+        }
+    }
+
     pub fn enabled(self) -> bool {
         self != Self::Off
     }
@@ -38,6 +46,9 @@ impl PdPressureConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.prefill.queue_routing || self.prefill.decode_fit.is_some() {
+            return Err("queue_routing is supported on decode only".into());
+        }
         self.prefill.validate()?;
         self.decode.validate()?;
         self.observation_config().validate()
@@ -54,7 +65,11 @@ impl PdPressureConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct StagePressureConfig {
+    /// Homogeneous Decode dimensions supplied by the operator for the mapped engine layout.
+    pub decode_fit: Option<DecodeFit>,
     pub mode: PressureMode,
+    /// Use the engine scheduler's capacity wait and an idle peer on Decode.
+    pub queue_routing: bool,
     pub high: f64,
     pub low: f64,
     pub poll_interval_ms: u64,
@@ -66,11 +81,21 @@ pub struct StagePressureConfig {
     pub mappings: Vec<PressureMapping>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodeFit {
+    pub block_size: usize,
+    pub usable_blocks: usize,
+    pub max_sequences: usize,
+}
+
 impl Default for StagePressureConfig {
     fn default() -> Self {
         let observation = StageObservationConfig::default();
         Self {
             mode: PressureMode::Off,
+            queue_routing: false,
+            decode_fit: None,
             high: 0.85,
             low: 0.70,
             poll_interval_ms: observation.poll_interval_ms,
@@ -90,8 +115,16 @@ impl StagePressureConfig {
     }
 
     fn validate(&self) -> Result<(), String> {
-        if self.mode == PressureMode::On {
-            return Err("on is not implemented; use off or shadow".into());
+        if let Some(layout) = &self.decode_fit {
+            if !self.queue_routing
+                || layout.block_size == 0
+                || layout.usable_blocks == 0
+                || layout.max_sequences == 0
+            {
+                return Err(
+                    "decode_fit requires queue_routing and positive layout dimensions".into(),
+                );
+            }
         }
         if !self.low.is_finite()
             || !self.high.is_finite()
@@ -106,6 +139,7 @@ impl StagePressureConfig {
     pub(crate) fn observation_config(&self) -> StageObservationConfig {
         StageObservationConfig {
             enabled: self.enabled(),
+            collect_queue: self.queue_routing,
             poll_interval_ms: self.poll_interval_ms,
             timeout_ms: self.timeout_ms,
             max_age_ms: self.max_age_ms,

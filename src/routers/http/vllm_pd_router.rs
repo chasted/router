@@ -97,7 +97,7 @@ fn program_unavailable(
 /// vLLM PD Router that extends PdRouterBase with vLLM-specific request handling
 #[derive(Debug)]
 pub struct VllmPDRouter {
-    /// Native P/D shadow telemetry, owned and cancelled with this router.
+    /// Native P/D pressure telemetry, owned and cancelled with this router.
     pressure: Option<Arc<crate::kv_pressure::KvPressureRuntime>>,
     epd: Option<super::epd::EncoderStage>,
     /// Underlying PD router for most functionality
@@ -3972,6 +3972,9 @@ impl RouterTrait for VllmPDRouter {
 
     /// Route a transparent proxy request through the P/D disaggregation pipeline
     /// This handles any path/body and routes through prefill->decode stages
+    #[tracing::instrument(target = "pd_queue_probe", level = "debug", name = "pd_request",
+        skip_all, fields(request_id = headers.and_then(|h| h.get("x-request-id"))
+            .and_then(|id| id.to_str().ok()).unwrap_or("")))]
     async fn route_transparent(
         &self,
         headers: Option<&HeaderMap>,

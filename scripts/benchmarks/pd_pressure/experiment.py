@@ -370,8 +370,15 @@ class Sampler:
                         self.directory
                         / f"{len(self.samples):05d}-{source['name']}.prom"
                     )
-                    file.write_bytes(raw)
-                    item.update(raw_file=file.name, sha256=file_hash(file))
+
+                    def persist_raw():
+                        file.write_bytes(raw)
+                        return file_hash(file)
+
+                    # Replay shares this event loop. Slow disks (especially
+                    # /mnt mounts) must not delay planned request arrivals.
+                    digest = await asyncio.to_thread(persist_raw)
+                    item.update(raw_file=file.name, sha256=digest)
             except (
                 aiohttp.ClientError,
                 asyncio.TimeoutError,
@@ -382,6 +389,11 @@ class Sampler:
                 self.errors.append(copy.deepcopy(item))
             item["ended_ms"] = (time.monotonic() - self.start) * 1000
             self.samples.append(item)
+
+    async def write_index(self):
+        await asyncio.to_thread(
+            write_json, self.directory / "samples.json", self.samples
+        )
 
     def counter_delta(self, source, selector):
         first = previous = None
@@ -504,7 +516,7 @@ async def run_arm(recorder, plan, rows, iteration, name):
                     await sampling
                     await sampler.sample(session)
                 finally:
-                    write_json(sampler.directory / "samples.json", sampler.samples)
+                    await sampler.write_index()
             if any(p.poll() is not None for p in owned):
                 raise ValueError("owned process exited during measurement")
             overrides = {}

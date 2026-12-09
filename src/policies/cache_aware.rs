@@ -96,6 +96,8 @@ pub struct CacheAwarePlacement {
 
 /// Prefix matching prepared before PD admission; selection samples fresh load.
 pub struct PreparedCacheSelection {
+    /// Single-prompt size agreed by all prepared workers, before any speculative cache credit.
+    pub(crate) prompt_tokens: Option<usize>,
     tree: Arc<Tree>,
     candidates: HashMap<String, (Vec<Arc<str>>, f64)>,
 }
@@ -405,6 +407,8 @@ impl CacheAwarePolicy {
         // for every candidate.
         let mut encoded: HashMap<&[u32], Arc<str>> = HashMap::new();
         let mut candidates = HashMap::new();
+        let mut prompt_tokens = None;
+        let mut homogeneous = true;
         for index in healthy {
             let worker = &workers[index];
             let prompts = tokens.prompts_for(worker.as_ref());
@@ -440,9 +444,15 @@ impl CacheAwarePolicy {
             } else {
                 matched as f64 / input as f64
             };
+            homogeneous &= keys.len() == 1 && prompt_tokens.is_none_or(|len| len == input);
+            prompt_tokens = Some(input);
             candidates.insert(worker.url().to_owned(), (keys, rate));
         }
-        Some(PreparedCacheSelection { tree, candidates })
+        Some(PreparedCacheSelection {
+            tree,
+            candidates,
+            prompt_tokens: prompt_tokens.filter(|_| homogeneous),
+        })
     }
 
     pub(crate) fn select_prepared(

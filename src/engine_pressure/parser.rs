@@ -1,4 +1,4 @@
-use super::{InvalidReason, MetricSelector, PressureMapping, PressureStage};
+use super::{store::SchedulerQueue, InvalidReason, MetricSelector, PressureMapping, PressureStage};
 use std::collections::BTreeMap;
 
 struct Point {
@@ -26,6 +26,27 @@ pub(crate) fn parse_usage(
     if identity.value != 1.0 {
         return Err(InvalidReason::IdentityMismatch);
     }
+    check_identity_labels(&identity.labels, stage, mapping, true)?;
+    check_identity_labels(&usage.labels, stage, mapping, false)?;
+    if mapping
+        .usage
+        .labels
+        .iter()
+        .any(|(key, value)| identity.labels.get(key) != Some(value))
+    {
+        return Err(InvalidReason::IdentityMismatch);
+    }
+    Ok(usage.value)
+}
+
+// The identity series supplies every field. Native gauges may omit them,
+// but any field they do carry must agree with the same live binding.
+fn check_identity_labels(
+    labels: &BTreeMap<String, String>,
+    stage: PressureStage,
+    mapping: &PressureMapping,
+    required: bool,
+) -> Result<(), InvalidReason> {
     let rank = mapping
         .dp_rank
         .map_or_else(|| "aggregate".into(), |rank| rank.to_string());
@@ -40,29 +61,51 @@ pub(crate) fn parse_usage(
             mapping.expected_layout_fingerprint.as_str(),
         ),
     ] {
-        if identity.labels.get(label).map(String::as_str) != Some(expected) {
-            return Err(InvalidReason::IdentityMismatch);
-        }
-        // Decorated usage may carry identity fields beyond the selector. They
-        // must not contradict the bridge (especially rank versus aggregate).
-        if usage
-            .labels
+        if labels
             .get(label)
-            .is_some_and(|actual| actual != expected)
+            .map_or(required, |actual| actual != expected)
         {
             return Err(InvalidReason::IdentityMismatch);
         }
     }
-    // Explicit series join: at least engine and model_name are required by config.
-    if mapping
-        .usage
-        .labels
-        .iter()
-        .any(|(key, value)| identity.labels.get(key) != Some(value))
-    {
-        return Err(InvalidReason::IdentityMismatch);
+    Ok(())
+}
+
+/// Use the same scrape and engine/model labels as the verified occupancy series.
+/// Waiting for remote KV or another dependency alone does not mean capacity wait.
+pub(crate) fn parse_queue(
+    body: &str,
+    stage: PressureStage,
+    mapping: &PressureMapping,
+) -> Result<SchedulerQueue, InvalidReason> {
+    let count = |name: &str, reason: Option<&str>| {
+        let mut labels = mapping.usage.labels.clone();
+        if let Some(reason) = reason {
+            labels.insert("reason".into(), reason.into());
+        }
+        let point = select(
+            body,
+            &MetricSelector {
+                name: name.into(),
+                labels,
+            },
+        )?;
+        check_identity_labels(&point.labels, stage, mapping, false)?;
+        let n = point.value;
+        if !(0.0..=9_007_199_254_740_991.0).contains(&n) || n.fract() != 0.0 {
+            return Err(InvalidReason::InvalidQueue);
+        }
+        Ok(n as u64)
+    };
+    let queue = SchedulerQueue {
+        running: count("vllm:num_requests_running", None)?,
+        waiting: count("vllm:num_requests_waiting", None)?,
+        capacity_waiting: count("vllm:num_requests_waiting_by_reason", Some("capacity"))?,
+    };
+    if queue.capacity_waiting > queue.waiting {
+        return Err(InvalidReason::InvalidQueue);
     }
-    Ok(usage.value)
+    Ok(queue)
 }
 
 fn select(body: &str, selector: &MetricSelector) -> Result<Point, InvalidReason> {

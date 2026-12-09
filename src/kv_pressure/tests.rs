@@ -54,7 +54,68 @@ fn worker(url: &str) -> Arc<dyn Worker> {
 }
 
 #[test]
-fn defaults_are_off_and_shadow_without_mappings_is_safe() {
+fn queue_pressure_requires_engine_scoped_integer_scheduler_counts() {
+    use crate::engine_pressure::{parser::parse_queue, store::SchedulerQueue};
+    let bind = mapping("http://d0", "http://metrics/d0");
+    let stage = PressureStage::Decode;
+    let series = |running: &str, waiting: &str, cap: &str| {
+        let labels = r#"engine="0",model_name="m""#;
+        format!(
+            "vllm:num_requests_running{{{labels}}} {running}\n\
+                 vllm:num_requests_waiting{{{labels}}} {waiting}\n\
+                 vllm:num_requests_waiting_by_reason{{{labels},reason=\"capacity\"}} {cap}\n\
+                 vllm:num_requests_waiting_by_reason{{{labels},reason=\"deferred\"}} 1\n"
+        )
+    };
+    let good = series("1", "3", "2");
+    assert_eq!(
+        parse_queue(&good, stage, &bind),
+        Ok(SchedulerQueue {
+            running: 1,
+            waiting: 3,
+            capacity_waiting: 2
+        })
+    );
+    for (running, waiting, capacity) in [
+        ("NaN", "1", "1"),
+        ("-1", "1", "1"),
+        ("2.5", "1", "1"),
+        ("0", "1", "2"),
+    ] {
+        assert_eq!(
+            parse_queue(&series(running, waiting, capacity), stage, &bind),
+            Err(InvalidReason::InvalidQueue)
+        );
+    }
+    for invalid in [
+        good.replace("capacity", "another_reason"),
+        good.replace("engine=\"0\"", "engine=\"1\""),
+    ] {
+        assert_eq!(
+            parse_queue(&invalid, stage, &bind),
+            Err(InvalidReason::MissingSeries)
+        );
+    }
+    assert_eq!(
+        parse_queue(&good.repeat(2), stage, &bind),
+        Err(InvalidReason::AmbiguousSeries)
+    );
+    assert_eq!(
+        parse_queue(
+            &good.replace("engine=\"0\"", "engine=\"0\",instance_epoch=\"other\""),
+            stage,
+            &bind
+        ),
+        Err(InvalidReason::IdentityMismatch)
+    );
+    let mut config = PdPressureConfig::default();
+    assert!(!config.decode.queue_routing);
+    config.prefill.queue_routing = true;
+    assert!(config.validate().unwrap_err().contains("decode only"));
+}
+
+#[test]
+fn defaults_are_off_and_enabled_modes_without_mappings_fall_back() {
     let config: PdPressureConfig = serde_json::from_str("{}").unwrap();
     assert!(!config.enabled());
     config.validate().unwrap();
@@ -65,7 +126,11 @@ fn defaults_are_off_and_shadow_without_mappings_is_safe() {
     shadow.validate().unwrap();
     let mut on = shadow.clone();
     on.prefill.mode = PressureMode::On;
-    assert!(on.validate().unwrap_err().contains("on is not implemented"));
+    on.validate().unwrap();
+    let runtime = super::KvPressureRuntime::new(on, reqwest::Client::new()).unwrap();
+    assert!(runtime
+        .snapshot(PressureStage::Prefill, &[], &[], Instant::now())
+        .is_err());
 }
 
 #[test]
@@ -137,6 +202,48 @@ fn config_rejects_overlapping_selectors_across_targets_and_stages() {
         .labels
         .insert("engine".into(), "1".into());
     config.validate().unwrap();
+}
+
+#[test]
+fn queue_metrics_on_a_shared_exporter_require_disjoint_engine_labels() {
+    let a = mapping("http://d0", "http://METRICS:80/metrics");
+    let mut b = mapping("http://d1", "http://metrics/metrics");
+    b.usage.name = "other_worker_kv_usage".into();
+    b.identity.name = "other_worker_identity".into();
+    b.expected_engine_id = "engine-b".into();
+    let mut config = PdPressureConfig::default();
+    config.decode.mappings = vec![a, b];
+    // Separate occupancy gauges are enough when queue collection is disabled.
+    config.validate().unwrap();
+    config.decode.mode = PressureMode::Shadow;
+    config.decode.queue_routing = true;
+    assert!(config
+        .validate()
+        .unwrap_err()
+        .contains("queue selectors may overlap"));
+
+    // An occupancy-only worker exposed alongside Decode must be disjoint too.
+    config
+        .prefill
+        .mappings
+        .push(config.decode.mappings.remove(0));
+    assert!(config
+        .validate()
+        .unwrap_err()
+        .contains("queue selectors may overlap"));
+    config.decode.mappings[0]
+        .usage
+        .labels
+        .insert("engine".into(), "1".into());
+    config.validate().unwrap();
+    config.decode.mappings[0]
+        .usage
+        .labels
+        .insert("reason".into(), "custom".into());
+    assert!(config
+        .validate()
+        .unwrap_err()
+        .contains("reserve the reason label"));
 }
 
 #[test]

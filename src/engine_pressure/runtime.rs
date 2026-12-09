@@ -1,5 +1,5 @@
 use super::{
-    parser::parse_usage,
+    parser::{parse_queue, parse_usage},
     store::{EngineKey, Store},
     EnginePressureConfig, InvalidReason, PressureMapping, PressureStage, StageObservationConfig,
     StageSnapshot,
@@ -234,12 +234,20 @@ impl EnginePressureRuntime {
             let result = response
                 .as_ref()
                 .map_err(|reason| *reason)
-                .and_then(|body| parse_usage(body, stage, &mapping));
+                .and_then(|body| {
+                    let usage = parse_usage(body, stage, &mapping)?;
+                    let queue = if config.collect_queue {
+                        parse_queue(body, stage, &mapping)
+                    } else {
+                        Err(InvalidReason::Off)
+                    };
+                    Ok((usage, queue))
+                });
             let reason = result
                 .as_ref()
                 .err()
                 .map_or("valid", |reason| reason.as_str());
-            let accepted = self.store.lock().publish(
+            let accepted = self.store.lock().publish_observation(
                 ticket,
                 completed,
                 &mapping.expected_layout_fingerprint,

@@ -21,6 +21,7 @@ pub enum InvalidReason {
     AmbiguousSeries,
     IdentityMismatch,
     InvalidUsage,
+    InvalidQueue,
     Stale,
     Skew,
     LayoutMismatch,
@@ -43,6 +44,7 @@ impl InvalidReason {
             Self::AmbiguousSeries => "ambiguous_series",
             Self::IdentityMismatch => "identity_mismatch",
             Self::InvalidUsage => "invalid_usage",
+            Self::InvalidQueue => "invalid_queue",
             Self::Stale => "stale",
             Self::Skew => "skew",
             Self::LayoutMismatch => "layout_mismatch",
@@ -51,9 +53,17 @@ impl InvalidReason {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerQueue {
+    pub running: u64,
+    pub waiting: u64,
+    pub capacity_waiting: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct EngineSample {
     pub usage: f64,
+    pub queue: Result<SchedulerQueue, InvalidReason>,
     pub scrape_started_at: Instant,
     pub scrape_completed_at: Instant,
     pub source_sample_time: Option<SystemTime>,
@@ -216,12 +226,28 @@ impl Store {
         })
     }
 
+    #[cfg(all(test, feature = "cpu", feature = "ready"))]
     pub fn publish(
         &mut self,
         ticket: ScrapeTicket,
         completed: Instant,
         layout: &str,
         value: Result<f64, InvalidReason>,
+    ) -> bool {
+        self.publish_observation(
+            ticket,
+            completed,
+            layout,
+            value.map(|v| (v, Err(InvalidReason::Off))),
+        )
+    }
+
+    pub fn publish_observation(
+        &mut self,
+        ticket: ScrapeTicket,
+        completed: Instant,
+        layout: &str,
+        value: Result<(f64, Result<SchedulerQueue, InvalidReason>), InvalidReason>,
     ) -> bool {
         let Some(binding) = self.bindings.get_mut(&ticket.key) else {
             return false;
@@ -232,7 +258,7 @@ impl Store {
         {
             return false;
         }
-        binding.value = value.and_then(|usage| {
+        binding.value = value.and_then(|(usage, queue)| {
             if !usage.is_finite() || !(0.0..=1.0).contains(&usage) {
                 return Err(InvalidReason::InvalidUsage);
             }
@@ -244,6 +270,7 @@ impl Store {
             }
             Ok(EngineSample {
                 usage,
+                queue,
                 scrape_started_at: ticket.started,
                 scrape_completed_at: completed,
                 source_sample_time: None,

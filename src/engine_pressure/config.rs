@@ -37,34 +37,36 @@ impl EnginePressureConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        let mut mappings: Vec<&PressureMapping> = Vec::new();
+        let mut mappings: Vec<(&PressureMapping, bool)> = Vec::new();
         for stage in [PressureStage::Prefill, PressureStage::Decode] {
             self.stage(stage)
                 .validate()
                 .map_err(|error| format!("engine_pressure.{}: {error}", stage.as_str()))?;
+            let collect_queue = self.stage(stage).collect_queue;
             for mapping in &self.stage(stage).mappings {
-                if mappings
-                    .iter()
-                    .any(|other| usage_selectors_overlap(other, mapping))
-                {
+                if mappings.iter().any(|(other, other_queue)| {
+                    selectors_overlap(other, mapping, collect_queue || *other_queue)
+                }) {
                     return Err(
-                        "engine_pressure: usage selectors may overlap within or across stages"
+                        "engine_pressure: usage or scheduler queue selectors may overlap within or across stages"
                             .into(),
                     );
                 }
-                mappings.push(mapping);
+                mappings.push((mapping, collect_queue));
             }
         }
         Ok(())
     }
 }
 
-fn usage_selectors_overlap(left: &PressureMapping, right: &PressureMapping) -> bool {
+fn selectors_overlap(left: &PressureMapping, right: &PressureMapping, collect_queue: bool) -> bool {
     // Equal selectors are not the only overlap: a less specific selector also
     // matches every series selected by its refinement. URL parsing normalizes
     // host case/default ports before comparing the explicit scrape endpoints.
     url::Url::parse(&left.metrics_url).ok() == url::Url::parse(&right.metrics_url).ok()
-        && left.usage.name == right.usage.name
+        // Queue metric names are fixed across engines, even when occupancy
+        // gauges on the shared exporter have different names.
+        && (collect_queue || left.usage.name == right.usage.name)
         && !left.usage.labels.iter().any(|(key, value)| {
             right
                 .usage
@@ -78,6 +80,7 @@ fn usage_selectors_overlap(left: &PressureMapping, right: &PressureMapping) -> b
 #[serde(default, deny_unknown_fields)]
 pub struct StageObservationConfig {
     pub enabled: bool,
+    pub collect_queue: bool,
     pub poll_interval_ms: u64,
     pub timeout_ms: u64,
     pub max_age_ms: u64,
@@ -91,6 +94,7 @@ impl Default for StageObservationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            collect_queue: false,
             poll_interval_ms: 1_000,
             timeout_ms: 500,
             max_age_ms: 2_000,
@@ -140,6 +144,11 @@ impl StageObservationConfig {
         let mut series = HashSet::new();
         for mapping in &self.mappings {
             mapping.validate()?;
+            if self.collect_queue && mapping.usage.labels.contains_key("reason") {
+                return Err(
+                    "queue observations reserve the reason label for scheduler wait reasons".into(),
+                );
+            }
             if !endpoints.insert((&mapping.inference_endpoint, mapping.dp_rank))
                 || !series.insert((
                     &mapping.metrics_url,
